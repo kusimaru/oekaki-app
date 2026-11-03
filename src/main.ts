@@ -158,7 +158,7 @@ function draw() {
   vctx.strokeRect(0, 0, doc.width, doc.height);
   tools.drawOverlay(vctx, zoom);
   // ブラシカーソル: 描く線と同じ太さの円(ドキュメント座標なのでズームに追従)
-  if (cursorPos && !handKeyHeld && (tools.tool === 'pen' || tools.tool === 'eraser')) {
+  if (cursorPos && !handKeyHeld && mode !== 'pan' && (tools.tool === 'pen' || tools.tool === 'eraser')) {
     vctx.beginPath();
     vctx.arc(cursorPos.x, cursorPos.y, options.size / 2, 0, Math.PI * 2);
     vctx.strokeStyle = 'rgba(0,0,0,.6)'; vctx.lineWidth = 1 / zoom; vctx.stroke();
@@ -216,6 +216,7 @@ function startPan(ev: PointerEvent) {
   mode = 'pan';
   panId = ev.pointerId;
   panStart = { x: ev.clientX, y: ev.clientY, px: panX, py: panY };
+  syncToolbar();
 }
 function startPinch() {
   const p = pinchInfo();
@@ -252,6 +253,7 @@ view.addEventListener('pointerdown', ev => {
   // キー受け取り先に焦点を移す(iPad ではページに焦点がないと外付けキー / 左手デバイスのキーが届かない)
   focusKeys();
   cursorPos = toDoc(ev);
+  notePointer(ev);
 
   if (ev.pointerType === 'pen') {
     // 手のひらが先に触れていても Pencil を優先する
@@ -283,6 +285,7 @@ view.addEventListener('pointerdown', ev => {
 });
 
 view.addEventListener('pointermove', ev => {
+  notePointer(ev);
   if (touchPts.has(ev.pointerId)) touchPts.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
   if (ev.pointerType !== 'touch' || mode !== 'draw' || !drawIsPen) cursorPos = toDoc(ev);
   if (mode === 'pinch' && touchPts.size >= 2) {
@@ -317,7 +320,7 @@ function pointerEnd(ev: PointerEvent) {
   } else if (mode === 'draw' && ev.pointerId === drawId) {
     endDraw(ev);
   }
-  requestRender();
+  syncToolbar();
 }
 view.addEventListener('pointerup', pointerEnd);
 view.addEventListener('pointercancel', pointerEnd);
@@ -326,7 +329,7 @@ view.addEventListener('touchstart', ev => ev.preventDefault(), { passive: false 
 view.addEventListener('touchmove', ev => ev.preventDefault(), { passive: false });
 document.addEventListener('gesturestart', ev => ev.preventDefault());
 document.addEventListener('gesturechange', ev => ev.preventDefault());
-view.addEventListener('pointerleave', () => { cursorPos = null; requestRender(); });
+view.addEventListener('pointerleave', () => { cursorPos = null; updateHandCursor(); requestRender(); });
 view.addEventListener('contextmenu', ev => ev.preventDefault());
 view.addEventListener('wheel', ev => {
   ev.preventDefault();
@@ -528,10 +531,35 @@ function setTool(t: ToolId) {
 }
 /** ツールバーの強調とカーソルを今の状態に合わせる(キーを押している間は手のひらとして見せる) */
 function syncToolbar() {
-  const shown: ToolId = handKeyHeld ? 'hand' : tools.tool;
+  // キーを押している間と、キャンバスを動かしている間は手のひらとして見せる
+  const shown: ToolId = handKeyHeld || mode === 'pan' ? 'hand' : tools.tool;
   document.querySelectorAll<HTMLButtonElement>('#tools button').forEach(b => b.classList.toggle('active', b.dataset.tool === shown));
   view.style.cursor = CURSORS[shown] ?? 'crosshair';
+  updateHandCursor();
   requestRender();
+}
+/**
+ * ペンや指で操作する端末では、ブラウザのカーソルが画面に出ないことがある。
+ * そのため、マウス以外は手のひらの絵をカーソルの位置に重ねて表示する
+ */
+const handCursor = $('hand-cursor');
+handCursor.innerHTML = ICONS.hand;
+let lastPointer: { x: number; y: number; type: string } | null = null;
+function notePointer(ev: PointerEvent) {
+  if (mode === 'pan' && ev.pointerId !== panId) return; // 動かしている指やペンの位置だけを追う
+  lastPointer = { x: ev.clientX, y: ev.clientY, type: ev.pointerType };
+  updateHandCursor();
+}
+function updateHandCursor() {
+  const engaged = handKeyHeld !== null || tools.tool === 'hand';
+  const p = lastPointer;
+  // 動かしている最中は常に出す。動かす前はペンが画面の近くにあるときだけ出す(指は触れるまで位置が分からない)
+  const show = !!p && p.type !== 'mouse' && (mode === 'pan' || (engaged && p.type === 'pen' && cursorPos !== null));
+  handCursor.hidden = !show;
+  if (show && p) {
+    const r = viewport.getBoundingClientRect();
+    handCursor.style.transform = `translate(${p.x - r.left}px, ${p.y - r.top}px) translate(-50%, -50%)`;
+  }
 }
 /**
  * 手のひらは「押している間だけ」のツール。
