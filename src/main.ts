@@ -158,7 +158,7 @@ function draw() {
   vctx.strokeRect(0, 0, doc.width, doc.height);
   tools.drawOverlay(vctx, zoom);
   // ブラシカーソル: 描く線と同じ太さの円(ドキュメント座標なのでズームに追従)
-  if (cursorPos && (tools.tool === 'pen' || tools.tool === 'eraser')) {
+  if (cursorPos && !handKeyHeld && (tools.tool === 'pen' || tools.tool === 'eraser')) {
     vctx.beginPath();
     vctx.arc(cursorPos.x, cursorPos.y, options.size / 2, 0, Math.PI * 2);
     vctx.strokeStyle = 'rgba(0,0,0,.6)'; vctx.lineWidth = 1 / zoom; vctx.stroke();
@@ -201,12 +201,12 @@ let drawIsPen = false;
 let panId: number | null = null;
 let panStart = { x: 0, y: 0, px: 0, py: 0 };
 let pinchStart = { dist: 1, zoom: 1, docX: 0, docY: 0 };
-let spaceDown = false;
-/** H を押している最中か / 押した時刻 / 押している間にパンしたか */
-let hHeld = false, hDownAt = 0, hUsed = false;
-let spaceDownAt = 0;
-/** Space を押している間にパンなどの操作をしたか(したら「押している間だけ」の使い方とみなす) */
-let spaceUsed = false;
+/** 手のひらのキー(H / Space)を押している最中なら、そのキーの種類 */
+let handKeyHeld: 'h' | 'space' | null = null;
+/** キーを押した時刻 / 押している間にパンしたか(短く押しただけかの判定用) */
+let handKeyAt = 0, handKeyUsed = false;
+/** 手のひらから戻るツール */
+let handReturn: ToolId | null = null;
 
 function pinchInfo() {
   const [a, b] = [...touchPts.values()];
@@ -232,13 +232,12 @@ function endDraw(ev: PointerEvent | null) {
 }
 /** ツールに応じて描画またはパンを開始する(ペン / マウス / 指すべて共通) */
 function startPointer(ev: PointerEvent) {
-  if (tools.tool === 'zoom' && ev.button === 0 && !spaceDown) {
+  if (tools.tool === 'zoom' && ev.button === 0 && !handKeyHeld) {
     zoomAt(ev.clientX, ev.clientY, ev.altKey ? 0.8 : 1.25);
     return;
   }
-  if (spaceDown) spaceUsed = true;
-  if (hHeld) hUsed = true;
-  if (tools.tool === 'hand' || spaceDown || ev.button === 1) { startPan(ev); return; }
+  if (handKeyHeld) handKeyUsed = true;
+  if (tools.tool === 'hand' || handKeyHeld || ev.button === 1) { startPan(ev); return; }
   if (ev.button !== 0) return;
   mode = 'draw';
   drawId = ev.pointerId;
@@ -299,7 +298,7 @@ view.addEventListener('pointermove', ev => {
   } else if (mode === 'draw' && ev.pointerId === drawId) {
     const events = typeof ev.getCoalescedEvents === 'function' && ev.getCoalescedEvents().length ? ev.getCoalescedEvents() : [ev];
     for (const e of events) tools.move(toDoc(e), info(e));
-  } else if (mode === 'none' && tools.tool === 'move' && ev.pointerType !== 'touch') {
+  } else if (mode === 'none' && tools.tool === 'move' && !handKeyHeld && ev.pointerType !== 'touch') {
     view.style.cursor = tools.hoverCursor(toDoc(ev));
   }
   requestRender();
@@ -314,6 +313,7 @@ function pointerEnd(ev: PointerEvent) {
   } else if (mode === 'pan' && ev.pointerId === panId) {
     mode = 'none';
     panId = null;
+    if (!handKeyHeld) releaseHand(); // 手のひらは離したら解除(キーを押している間はキーを離すまで続ける)
   } else if (mode === 'draw' && ev.pointerId === drawId) {
     endDraw(ev);
   }
@@ -349,7 +349,7 @@ const TOOL_DEFS: ToolDef[] = [
   { id: 'ellipse', label: '楕円', key: 'U で切替' },
   { id: 'line', label: 'ライン', key: 'U で切替' },
   { id: 'rotate', label: '回転', key: 'R' },
-  { id: 'hand', label: '手のひら', key: 'H / Space' },
+  { id: 'hand', label: '手のひら(押している間だけ。離すと元のツールに戻る)', key: 'H / Space' },
   { id: 'zoom', label: 'ズーム(Alt+クリックで縮小)', key: 'Z' },
 ];
 const TOOL_ORDER_KEY = 'oekaki.toolOrder';
@@ -381,7 +381,7 @@ function renderToolbar() {
     b.innerHTML = ICONS[id];
     b.draggable = true;
     b.classList.toggle('active', tools.tool === id);
-    b.addEventListener('click', () => setTool(id));
+    b.addEventListener('click', () => { if (id === 'hand') toggleHand(); else setTool(id); });
     b.addEventListener('dragstart', ev => {
       dragToolId = id;
       b.classList.add('dragging');
@@ -515,7 +515,8 @@ function rememberSize() {
   localStorage.setItem(SIZES_KEY, JSON.stringify(toolSizes));
 }
 function setTool(t: ToolId) {
-  if (t !== 'hand') spaceLatchPrev = null; // 別のツールを選んだら Space の切り替え状態を解除
+  if (t === 'hand') { if (tools.tool !== 'hand') handReturn = tools.tool; }
+  else { handReturn = null; handKeyHeld = null; }
   const slot = sizeSlot(t);
   if (slot !== sizeSlot(tools.tool) || options.size !== toolSizes[slot]) {
     options.size = toolSizes[slot];
@@ -523,12 +524,33 @@ function setTool(t: ToolId) {
     $('opt-size-label').textContent = String(options.size);
   }
   tools.setTool(t);
-  document.querySelectorAll<HTMLButtonElement>('#tools button').forEach(b => b.classList.toggle('active', b.dataset.tool === t));
-  view.style.cursor = CURSORS[t] ?? 'crosshair';
+  syncToolbar();
+}
+/** ツールバーの強調とカーソルを今の状態に合わせる(キーを押している間は手のひらとして見せる) */
+function syncToolbar() {
+  const shown: ToolId = handKeyHeld ? 'hand' : tools.tool;
+  document.querySelectorAll<HTMLButtonElement>('#tools button').forEach(b => b.classList.toggle('active', b.dataset.tool === shown));
+  view.style.cursor = CURSORS[shown] ?? 'crosshair';
+  requestRender();
+}
+/**
+ * 手のひらは「押している間だけ」のツール。
+ * - H / Space を押している間: ツールを切り替えずにパンする(変形中の枠も確定しない)
+ * - H / Space を短く押す、またはツールバーのボタン: 次のドラッグだけ手のひら。離すと元のツールに戻る
+ *   (押す / 離すを一瞬で送る左手デバイスでも使えるようにするため)。もう一度押すと取りやめる
+ */
+function releaseHand() {
+  if (tools.tool !== 'hand') return;
+  setTool(handReturn && handReturn !== 'hand' ? handReturn : 'pen');
+}
+function toggleHand() {
+  if (tools.tool === 'hand') { releaseHand(); return; }
+  setTool('hand');
+  if (!keyMonitor) setStatus('手のひら: ドラッグで移動します。離すと元のツールに戻ります');
 }
 
 // Photoshop 準拠のショートカット
-const KEY_TOOLS: Record<string, ToolId> = { v: 'move', m: 'select', l: 'lasso', i: 'eyedropper', b: 'pen', e: 'eraser', g: 'bucket', r: 'rotate', h: 'hand', z: 'zoom' };
+const KEY_TOOLS: Record<string, ToolId> = { v: 'move', m: 'select', l: 'lasso', i: 'eyedropper', b: 'pen', e: 'eraser', g: 'bucket', r: 'rotate', z: 'zoom' };
 const SHAPE_CYCLE: ToolId[] = ['rect', 'ellipse', 'line'];
 function setBrushSize(n: number) {
   options.size = Math.max(1, Math.min(100, Math.round(n)));
@@ -652,9 +674,12 @@ window.addEventListener('keydown', ev => {
   const t = ev.target as HTMLElement;
   if (t !== keySink && (t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement || t instanceof HTMLSelectElement || t.closest('dialog') || !$('library').hidden)) return;
   if (t === keySink && !ev.ctrlKey && !ev.metaKey && ev.key.length === 1) ev.preventDefault(); // 入力欄に文字を溜めない
-  if (ev.code === 'Space' || ev.key === ' ') {
+  const handKey = handKeyOf(ev);
+  if (handKey) {
     ev.preventDefault();
-    if (!ev.repeat && !spaceDown) { spaceDown = true; spaceDownAt = Date.now(); spaceUsed = false; }
+    if (ev.repeat || handKeyHeld || mode === 'draw' || isEmpty()) return;
+    handKeyHeld = handKey; handKeyAt = Date.now(); handKeyUsed = false;
+    syncToolbar();
     return;
   }
   const k = keyOf(ev);
@@ -702,18 +727,6 @@ window.addEventListener('keydown', ev => {
     ev.preventDefault();
     return;
   }
-  // H: 手のひら。手のひらのときにもう一度押すと元のツールに戻る(左手デバイスで Space の代わりに使える)
-  // H: 押している間だけ手のひら(離すと元のツール)。短く押して離したときは手のひらのまま(Photoshop と同じ)
-  if (k === 'h') {
-    if (ev.repeat || hHeld) return;
-    if (tools.tool === 'hand' && handPrevTool) { const back = handPrevTool; handPrevTool = null; setTool(back); if (!keyMonitor) setStatus('手のひらを終了しました'); return; }
-    if (tools.tool !== 'hand') {
-      hHeld = true; hDownAt = Date.now(); hUsed = false;
-      handPrevTool = tools.tool;
-      setTool('hand');
-    }
-    return;
-  }
   if (KEY_TOOLS[k]) { setTool(KEY_TOOLS[k]); return; }
   if (k === 'u') {                                               // 図形ツールを切り替え
     const i = SHAPE_CYCLE.indexOf(tools.tool);
@@ -727,39 +740,22 @@ window.addEventListener('keydown', ev => {
   else if (k === 'escape') { tools.escape(); afterEdit(); }
   else if (k === 'delete' || k === 'backspace') { tools.deleteSelection(); afterEdit(); }
 });
-/**
- * Space: 押している間だけ手のひら(Photoshop と同じ)。
- * 左手デバイスは押す / 離すを一瞬で送ることがあるので、短く押して離した(その間に操作がなかった)ときは
- * 手のひらに切り替えたままにし、もう一度 Space で元のツールに戻す
- */
-let spaceLatchPrev: ToolId | null = null;
-/** H で手のひらにしたときの元のツール */
-let handPrevTool: ToolId | null = null;
+function handKeyOf(ev: KeyboardEvent): 'h' | 'space' | null {
+  if (ev.code === 'Space' || ev.key === ' ') return 'space';
+  if (!ev.ctrlKey && !ev.metaKey && !ev.altKey && keyOf(ev) === 'h') return 'h';
+  return null;
+}
 window.addEventListener('keyup', ev => {
-  if (keyOf(ev) !== 'h' || !hHeld) return;
-  hHeld = false;
-  const held = Date.now() - hDownAt >= 300 || hUsed;
-  if (held && handPrevTool && tools.tool === 'hand') {
-    const back = handPrevTool; handPrevTool = null; setTool(back);   // 押している間だけ → 元に戻す
-  } else if (!keyMonitor) setStatus('手のひら(H を押している間だけ使う場合は長押し。もう一度 H で元のツールに戻る)');
+  const key = handKeyOf(ev) ?? (keyOf(ev) === 'h' ? 'h' : null); // Ctrl などを先に離した場合も H として扱う
+  if (!key || key !== handKeyHeld) return;
+  handKeyHeld = null;
+  const tap = Date.now() - handKeyAt < 300 && !handKeyUsed;
+  if (tap) toggleHand();
+  else if (mode !== 'pan') releaseHand();
+  syncToolbar();
 });
-window.addEventListener('keyup', ev => {
-  if (ev.code !== 'Space' && ev.key !== ' ') return;
-  if (!spaceDown) return;
-  spaceDown = false;
-  const quick = Date.now() - spaceDownAt < 350 && !spaceUsed;
-  if (!quick) return;
-  if (spaceLatchPrev) {
-    const back = spaceLatchPrev;
-    spaceLatchPrev = null;
-    setTool(back);
-    if (!keyMonitor) setStatus('手のひらを終了しました');
-  } else if (tools.tool !== 'hand') {
-    spaceLatchPrev = tools.tool;
-    setTool('hand');
-    if (!keyMonitor) setStatus('手のひら(もう一度 Space で元のツールに戻る)');
-  }
-});
+// キーを押したまま別の画面へ移ると「離した」が届かないので、押していない状態に戻す
+window.addEventListener('blur', () => { if (handKeyHeld) { handKeyHeld = null; syncToolbar(); } });
 
 function undo() { tools.cancel(); tools.commitTransform(); if (history.undo(doc)) { markDirty(); afterEdit(); } }
 function redo() { tools.cancel(); tools.commitTransform(); if (history.redo(doc)) { markDirty(); afterEdit(); } }
